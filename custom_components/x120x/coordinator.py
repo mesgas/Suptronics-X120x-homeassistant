@@ -12,6 +12,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_SCAN_INTERVAL
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CHARGE_LIMIT_FLOOR,
@@ -40,6 +41,13 @@ from .const import (
     SHUTDOWN_STARTUP_GRACE_SECONDS,
 )
 from .hardware import X120XData, X120XDevice, X120XError
+from .rest import (
+    REST_DURATION_SECONDS,
+    REST_EVERY_SECONDS,
+    RestCheck,
+    rest_capacity,
+    rest_voltage,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,6 +65,10 @@ class X120XCoordinator(DataUpdateCoordinator[X120XData]):
 
     Both must allow it before the charge-enable pin is driven, so the window
     works without anyone having to write an automation.
+
+    The gauge's percentage trails the real charge while the pack charges, so
+    near the upper limit charging is paused for a few minutes and the window
+    is decided on the voltage at rest instead (see rest.py).
     """
 
     config_entry: X120XConfigEntry
@@ -87,6 +99,12 @@ class X120XCoordinator(DataUpdateCoordinator[X120XData]):
         # limit and has not yet been told to stop.
         self._window_allows = True
 
+        # The rest check: when the current one began, when the last one
+        # ended (monotonic seconds), and its result.
+        self._resting_since: float | None = None
+        self._last_rest_at: float | None = None
+        self.last_rest: RestCheck | None = None
+
         self.shutdown_enabled = False
         self.shutdown_below = DEFAULT_SHUTDOWN_BELOW
         self._started_at = time.monotonic()
@@ -106,6 +124,18 @@ class X120XCoordinator(DataUpdateCoordinator[X120XData]):
     def effective_charge_limit_min(self) -> float:
         """Lower limit, never above the upper one."""
         return min(self.charge_limit_min, self.charge_limit_max)
+
+    @property
+    def charge_stop_voltage(self) -> float | None:
+        """Rest voltage that stops charging; None for a window ending at 100%."""
+        if self.charge_limit_max >= 100:
+            return None
+        return round(rest_voltage(self.charge_limit_max), 3)
+
+    @property
+    def rest_check_running(self) -> bool:
+        """Whether charging is paused right now for a rest check."""
+        return self._resting_since is not None
 
     # --- Lifecycle ------------------------------------------------------------
 
@@ -149,6 +179,8 @@ class X120XCoordinator(DataUpdateCoordinator[X120XData]):
         # off until the pack had drained all the way to the lower one. The next
         # evaluation latches it off again if the pack really is above the limit.
         self._window_allows = True
+        # A check is due at once if the pack is near the new limit.
+        self._last_rest_at = None
         await self.async_request_refresh()
 
     # --- Automatic shutdown ---------------------------------------------------
@@ -291,13 +323,78 @@ class X120XCoordinator(DataUpdateCoordinator[X120XData]):
         )
         await self.hass.services.async_call("hassio", "host_shutdown", blocking=False)
 
-    def _charge_target(self, capacity: float) -> bool:
-        """Decide whether the charge-enable pin should be asserted."""
+    def _charge_target(self, capacity: float, voltage: float) -> bool:
+        """Decide whether charging is allowed.
+
+        Reaching the top on the gauge is a late stop, since the gauge trails
+        the pack while it charges: the rest check usually stops it first.
+        The way back down needs both the gauge and the voltage at the lower
+        limit; with charging off the voltage is a rest voltage, and the gauge
+        may still be catching up.
+        """
+        low = self.effective_charge_limit_min
         if capacity >= self.charge_limit_max:
             self._window_allows = False
-        elif capacity <= self.effective_charge_limit_min:
+        elif capacity <= low and rest_capacity(voltage) <= low:
             self._window_allows = True
         return self.charging_switch_on and self._window_allows
+
+    def _rest_check_due(self, now: float, target: bool, data: X120XData) -> bool:
+        """Whether to pause charging and read the rest voltage now.
+
+        Only while the pack really charges on the mains, and only once the
+        voltage under charge reads the upper limit: it reads above the rest
+        voltage, so below that the pack is surely short of the limit. A window
+        that ends at 100% is left to the charger, which ends a full charge.
+        """
+        return (
+            target
+            and self.device.charging_allowed
+            and data.ac_present
+            and self.charge_limit_max < 100
+            and data.capacity < 99
+            and rest_capacity(data.voltage) >= self.charge_limit_max
+            and (
+                self._last_rest_at is None
+                or now - self._last_rest_at >= REST_EVERY_SECONDS
+            )
+        )
+
+    def _rest_step(self, target: bool, data: X120XData) -> bool:
+        """Run the rest check; return the charge target, which it may end."""
+        now = time.monotonic()
+        if self._resting_since is not None:
+            if not target or not data.ac_present:
+                self._resting_since = None  # the switch, window or mains came first
+            elif now - self._resting_since >= REST_DURATION_SECONDS:
+                self._resting_since = None
+                self._last_rest_at = now
+                estimate = rest_capacity(data.voltage)
+                stop = estimate >= self.charge_limit_max
+                self.last_rest = RestCheck(
+                    at=dt_util.utcnow(),
+                    voltage=data.voltage,
+                    capacity=round(estimate, 2),
+                    gauge=data.capacity,
+                    stopped=stop,
+                )
+                _LOGGER.info(
+                    "Rest check: %.3f V is about %.1f%% (gauge %.1f%%, limit %.0f%%): %s",
+                    data.voltage,
+                    estimate,
+                    data.capacity,
+                    self.charge_limit_max,
+                    "charge stopped" if stop else "charging on",
+                )
+                if stop:
+                    self._window_allows = False
+                    target = False
+        elif self._rest_check_due(now, target, data):
+            self._resting_since = now
+            _LOGGER.debug(
+                "Rest check started at %.3f V (gauge %.1f%%)", data.voltage, data.capacity
+            )
+        return target
 
     # --- Polling --------------------------------------------------------------
 
@@ -307,23 +404,28 @@ class X120XCoordinator(DataUpdateCoordinator[X120XData]):
         except X120XError as err:
             raise UpdateFailed(str(err)) from err
 
-        target = self._charge_target(data.capacity)
-        if target != self.device.charging_allowed:
+        target = self._rest_step(
+            self._charge_target(data.capacity, data.voltage), data
+        )
+        # The pin is off during a rest check too; the window still allows
+        # charging then, and that is what the entities show.
+        pin = target and self._resting_since is None
+        if pin != self.device.charging_allowed:
             _LOGGER.debug(
-                "Charge window: %s charging at %.1f%% (window %.0f-%.0f%%, switch %s)",
-                "resuming" if target else "stopping",
+                "Charge pin: %s at %.1f%% %.3f V (window %.0f-%.0f%%, switch %s, rest check %s)",
+                "charging" if pin else "stopped",
                 data.capacity,
+                data.voltage,
                 self.effective_charge_limit_min,
                 self.charge_limit_max,
                 "on" if self.charging_switch_on else "off",
+                "running" if self._resting_since is not None else "no",
             )
             try:
-                await self.hass.async_add_executor_job(
-                    self.device.set_charging, target
-                )
+                await self.hass.async_add_executor_job(self.device.set_charging, pin)
             except X120XError as err:
                 raise UpdateFailed(str(err)) from err
-            data = replace(data, charging_allowed=target)
+        data = replace(data, charging_allowed=target)
 
         self._evaluate_shutdown(data)
         return data

@@ -46,6 +46,19 @@ async def async_get_config_entry_diagnostics(
             "switch_on": coordinator.charging_switch_on,
             "minimum": coordinator.effective_charge_limit_min,
             "maximum": coordinator.charge_limit_max,
+            "stop_voltage": coordinator.charge_stop_voltage,
+            "rest_check_running": coordinator.rest_check_running,
+            "last_rest_check": (
+                {
+                    "at": coordinator.last_rest.at.isoformat(),
+                    "voltage": coordinator.last_rest.voltage,
+                    "capacity": coordinator.last_rest.capacity,
+                    "gauge": coordinator.last_rest.gauge,
+                    "stopped": coordinator.last_rest.stopped,
+                }
+                if coordinator.last_rest
+                else None
+            ),
         },
         "automatic_shutdown": {
             "enabled": coordinator.shutdown_enabled,

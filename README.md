@@ -81,6 +81,19 @@ The *Battery charging* switch is the outer gate: with it off the pack never
 charges, whatever the window says. The defaults (95–100%) match the board's
 normal behaviour.
 
+**The rest check.** The gauge works its percentage out of the cell voltage,
+but slowly: while the pack charges, the current lifts the voltage and the
+percentage trails behind, by ten points or more on these boards. Stopping when
+the gauge reads the upper limit would leave the pack well past it, with the
+percentage still climbing for an hour after the charge has stopped. So once
+the voltage *under charge* reaches the limit, the integration pauses charging
+for three minutes, reads the voltage at rest and turns it into a charge with
+the curve of a typical lithium-ion cell. At or past the limit, charging stays
+off; short of it, charging carries on and the check comes again ten minutes
+later. During a check the entities still show the pack as charging. A window
+ending at 100% is left to the charger, which ends a full charge itself. The
+last check, and the voltage that stops the charge, are in the diagnostics.
+
 ---
 
 ## How the hardware works
