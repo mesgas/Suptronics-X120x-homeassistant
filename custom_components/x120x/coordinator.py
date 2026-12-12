@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
+from functools import partial
 import logging
 import time
+from typing import Any
 
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_SCAN_INTERVAL
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -41,6 +45,8 @@ from .const import (
     SHUTDOWN_STARTUP_GRACE_SECONDS,
 )
 from .hardware import X120XData, X120XDevice, X120XError
+from .history import LONG_DAYS, STORAGE_VERSION, LongHistory
+from .stats import compute_stats
 from .rest import (
     REST_DURATION_SECONDS,
     REST_EVERY_SECONDS,
@@ -105,6 +111,13 @@ class X120XCoordinator(DataUpdateCoordinator[X120XData]):
         self._last_rest_at: float | None = None
         self.last_rest: RestCheck | None = None
 
+        # A year of history for the statistics card, kept in .storage.
+        self.long = LongHistory()
+        self._store: Store[dict[str, Any]] = Store(
+            hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}.history"
+        )
+        self._last_ac: bool | None = None
+
         self.shutdown_enabled = False
         self.shutdown_below = DEFAULT_SHUTDOWN_BELOW
         self._started_at = time.monotonic()
@@ -150,7 +163,118 @@ class X120XCoordinator(DataUpdateCoordinator[X120XData]):
 
     async def async_close(self) -> None:
         """Release the hardware, re-enabling charging at the board default."""
+        await self.async_save_history()
         await self.hass.async_add_executor_job(self.device.close)
+
+    # --- Long history and statistics ------------------------------------------
+
+    async def async_load_history(self) -> None:
+        """Read the long history back from .storage."""
+        try:
+            self.long.load(await self._store.async_load())
+        except Exception:  # noqa: BLE001 - a bad file must not stop the UPS
+            _LOGGER.warning("X120X history could not be read; starting afresh", exc_info=True)
+
+    async def async_save_history(self) -> None:
+        """Write the long history now, the hour in progress included."""
+        try:
+            await self._store.async_save(self.long.as_dict())
+            self.long.dirty = False
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning("X120X history could not be saved", exc_info=True)
+
+    def _save_history_soon(self) -> None:
+        """Write once something worth it changed: an hour closed, an outage,
+        a rest check. Not every reading: the SD card is not rewritten for
+        nothing."""
+        if self.long.dirty:
+            self.long.dirty = False
+            self._store.async_delay_save(self.long.as_dict, 30)
+
+    async def async_stats(self, days: int) -> dict[str, Any]:
+        """The statistics of the last days, for the card."""
+        hours = self.long.all_hours()
+        outages = [dict(o) for o in self.long.outages]
+        rests = list(self.long.rests)
+        window = (self.effective_charge_limit_min, self.charge_limit_max)
+        tz = dt_util.get_default_time_zone()
+        return await self.hass.async_add_executor_job(
+            compute_stats, time.time(), days, hours, outages, rests, window, tz
+        )
+
+    def hours_for_export(self, days: int) -> list[dict[str, Any]]:
+        """The hourly history of the last days."""
+        since = time.time() - days * 86400
+        return [h for h in self.long.all_hours() if h["t"] + 3600 > since]
+
+    async def async_backfill_from_recorder(self) -> None:
+        """Take the older history from Home Assistant's own recorder, once.
+
+        The recorder keeps hourly statistics of the battery and voltage
+        sensors for as long as Home Assistant has been running, and the state
+        changes of the mains sensor for its purge window (ten days by
+        default). That fills the statistics card from the first day instead
+        of leaving it empty for weeks.
+        """
+        if self.long.backfilled:
+            return
+        try:
+            from homeassistant.components.recorder import get_instance
+            from homeassistant.components.recorder import history as rec_history
+            from homeassistant.components.recorder.statistics import (
+                statistics_during_period,
+            )
+
+            instance = get_instance(self.hass)
+            await instance.async_db_ready
+        except Exception:  # noqa: BLE001 - no recorder, nothing to take
+            _LOGGER.debug("No recorder: the X120X history starts from now")
+            return
+
+        registry = er.async_get(self.hass)
+        entry_id = self.config_entry.entry_id
+
+        def entity(platform: str, key: str) -> str | None:
+            return registry.async_get_entity_id(platform, DOMAIN, f"{entry_id}_{key}")
+
+        cap_id = entity("sensor", "battery")
+        volt_id = entity("sensor", "battery_voltage")
+        ac_id = entity("binary_sensor", "ac_power")
+        if cap_id is None:
+            return
+        start = dt_util.utcnow() - timedelta(days=LONG_DAYS)
+        try:
+            ids = {i for i in (cap_id, volt_id) if i}
+            stats = await instance.async_add_executor_job(
+                statistics_during_period,
+                self.hass, start, None, ids, "hour", {"voltage": "V"}, {"mean", "min", "max"},
+            )
+            changes: dict[str, list[Any]] = {}
+            if ac_id:
+                changes = await instance.async_add_executor_job(
+                    partial(
+                        rec_history.state_changes_during_period,
+                        self.hass, start, None, ac_id,
+                        no_attributes=True, include_start_time_state=True,
+                    )
+                )
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning("Could not read the older X120X history from the recorder", exc_info=True)
+            return
+
+        hours, outages = _history_from_recorder(
+            stats.get(cap_id, []),
+            stats.get(volt_id, []) if volt_id else [],
+            changes.get(ac_id, []) if ac_id else [],
+        )
+        added = self.long.backfill(hours, outages)
+        self.long.backfilled = True
+        self.long.dirty = True
+        self._save_history_soon()
+        _LOGGER.info(
+            "X120X history: %d hours and %d outages taken from the recorder",
+            added, len(outages),
+        )
 
     # --- Charge control -------------------------------------------------------
 
@@ -321,7 +445,26 @@ class X120XCoordinator(DataUpdateCoordinator[X120XData]):
             "Battery at %.0f%% on battery power: shutting the host down",
             data.capacity,
         )
+        self.long.mark_shutdown()
+        self.long.flush_minute()
+        await self.async_save_history()
         await self.hass.services.async_call("hassio", "host_shutdown", blocking=False)
+
+    def _record(self, data: X120XData) -> None:
+        """Feed the long history: the reading, and any outage it starts or ends."""
+        now = time.time()
+        h = self.long
+        if self._last_ac is None:
+            h.resume(now, data.capacity, data.voltage, data.ac_present)
+        elif data.ac_present != self._last_ac:
+            if data.ac_present:
+                h.outage_end(now, data.capacity, data.voltage)
+            else:
+                h.outage_start(now, data.capacity, data.voltage)
+        self._last_ac = data.ac_present
+        h.outage_sample(now, data.capacity, data.voltage, data.ac_present)
+        h.add_sample(now, data.capacity, data.voltage, data.ac_present, data.is_charging)
+        self._save_history_soon()
 
     def _charge_target(self, capacity: float, voltage: float) -> bool:
         """Decide whether charging is allowed.
@@ -378,6 +521,15 @@ class X120XCoordinator(DataUpdateCoordinator[X120XData]):
                     gauge=data.capacity,
                     stopped=stop,
                 )
+                self.long.add_rest(
+                    {
+                        "at": time.time(),
+                        "voltage": data.voltage,
+                        "capacity": round(estimate, 2),
+                        "gauge": data.capacity,
+                        "stopped": stop,
+                    }
+                )
                 _LOGGER.info(
                     "Rest check: %.3f V is about %.1f%% (gauge %.1f%%, limit %.0f%%): %s",
                     data.voltage,
@@ -427,5 +579,82 @@ class X120XCoordinator(DataUpdateCoordinator[X120XData]):
                 raise UpdateFailed(str(err)) from err
         data = replace(data, charging_allowed=target)
 
+        self._record(data)
         self._evaluate_shutdown(data)
         return data
+
+
+def _row_time(row: dict[str, Any]) -> float:
+    start = row["start"]
+    return start.timestamp() if isinstance(start, datetime) else float(start)
+
+
+def _history_from_recorder(
+    cap_rows: list[dict[str, Any]],
+    volt_rows: list[dict[str, Any]],
+    ac_states: list[Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Hours and outages, as the long history keeps them, from the recorder."""
+    volts = {int(_row_time(r)): r for r in volt_rows}
+    caps: dict[int, dict[str, Any]] = {}
+    for r in cap_rows:
+        if r.get("mean") is not None:
+            caps[int(_row_time(r))] = r
+
+    # Outages from the mains sensor: off is no mains, unknown is a gap.
+    outages: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    last_t = None
+    for state in ac_states:
+        t = state.last_changed.timestamp()
+        if state.state == "off" and current is None:
+            current = {"start": t, "end": None, "last_seen": t, "shutdown": False}
+        elif state.state in ("on", "unavailable", "unknown") and current is not None:
+            current["end"] = t if state.state == "on" else (last_t or t)
+            outages.append(current)
+            current = None
+        last_t = t
+    if current is not None:
+        current["end"] = current["last_seen"]
+        outages.append(current)
+
+    def cap_at(t: float, key: str = "mean") -> float:
+        row = caps.get(int(t) // 3600 * 3600)
+        return float(row[key]) if row and row.get(key) is not None else 0.0
+
+    for o in outages:
+        o["cap_start"] = cap_at(o["start"], "max")
+        o["cap_end"] = cap_at(o["end"], "min")
+        o["cap_min"] = min(o["cap_start"], o["cap_end"]) if o["cap_end"] else o["cap_start"]
+        o["v_start"] = o["v_end"] = 0
+
+    hours: list[dict[str, Any]] = []
+    prev: tuple[int, float] | None = None
+    for t in sorted(caps):
+        r = caps[t]
+        v = volts.get(t, {})
+        c = float(r["mean"])
+        on_battery = 0.0
+        for o in outages:
+            on_battery += max(0.0, min(o["end"], t + 3600) - max(o["start"], t))
+        up = down = 0.0
+        if prev and prev[0] == t - 3600:
+            d = c - prev[1]
+            if d >= 0.5:
+                up = d
+            elif d <= -0.5:
+                down = -d
+        prev = (t, c)
+        hours.append(
+            {
+                "t": t, "c": round(c, 2),
+                "cn": round(float(r.get("min") if r.get("min") is not None else c), 2),
+                "cx": round(float(r.get("max") if r.get("max") is not None else c), 2),
+                "v": round(float(v.get("mean") or 0), 3),
+                "vn": round(float(v.get("min") or v.get("mean") or 0), 3),
+                "vx": round(float(v.get("max") or v.get("mean") or 0), 3),
+                "m": 60, "b": min(60, round(on_battery / 60)), "g": 0,
+                "u": round(up, 2), "d": round(down, 2),
+            }
+        )
+    return hours, outages

@@ -6,10 +6,14 @@ import logging
 from pathlib import Path
 from typing import Any
 
+import voluptuous as vol
+
+from homeassistant.components import websocket_api
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
-from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.typing import ConfigType
@@ -45,7 +49,62 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     reason to wait for any of that.
     """
     await _async_register_frontend(hass)
+    websocket_api.async_register_command(hass, ws_stats)
+    websocket_api.async_register_command(hass, ws_hours)
     return True
+
+
+def _coordinator(hass: HomeAssistant, entry_id: str | None) -> X120XCoordinator | None:
+    """The UPS asked for, or the first one set up."""
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.state is not ConfigEntryState.LOADED:
+            continue
+        if entry_id is None or entry.entry_id == entry_id:
+            return entry.runtime_data
+    return None
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "x120x/stats",
+        vol.Optional("entry_id"): str,
+        vol.Optional("days", default=30): vol.All(int, vol.Range(min=1, max=366)),
+    }
+)
+@websocket_api.async_response
+async def ws_stats(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """The statistics card's data."""
+    coordinator = _coordinator(hass, msg.get("entry_id"))
+    if coordinator is None:
+        connection.send_error(msg["id"], "not_found", "No X120X UPS is set up")
+        return
+    result = await coordinator.async_stats(msg["days"])
+    result["name"] = coordinator.config_entry.title
+    if coordinator.data is not None:
+        result["capacity"] = coordinator.data.capacity
+    result["entry_id"] = coordinator.config_entry.entry_id
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "x120x/hours",
+        vol.Optional("entry_id"): str,
+        vol.Optional("days", default=366): vol.All(int, vol.Range(min=1, max=366)),
+    }
+)
+@callback
+def ws_hours(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """The hourly history, for the card's CSV export."""
+    coordinator = _coordinator(hass, msg.get("entry_id"))
+    if coordinator is None:
+        connection.send_error(msg["id"], "not_found", "No X120X UPS is set up")
+        return
+    connection.send_result(msg["id"], coordinator.hours_for_export(msg["days"]))
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: X120XConfigEntry) -> bool:
@@ -56,6 +115,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: X120XConfigEntry) -> boo
     await _async_register_frontend(hass)
 
     coordinator = X120XCoordinator(hass, entry)
+    await coordinator.async_load_history()
 
     try:
         await coordinator.async_open()
@@ -74,6 +134,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: X120XConfigEntry) -> boo
 
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    async def _save_on_stop(_: Event) -> None:
+        await coordinator.async_save_history()
+
+    entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _save_on_stop)
+    )
+    # The older history from the recorder, once, without holding setup up.
+    entry.async_create_background_task(
+        hass, coordinator.async_backfill_from_recorder(), "x120x history backfill"
+    )
     return True
 
 

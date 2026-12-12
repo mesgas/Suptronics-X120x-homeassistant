@@ -309,6 +309,55 @@ entities:               # explicit overrides, all optional
 
 ---
 
+## The statistics card
+
+A second card, `custom:x120x-stats-card`, puts a year of the UPS on a
+dashboard: the same statistics page as the
+[native Linux dashboard](https://github.com/mesgas/suptronics-x120x-linux).
+It comes with the integration and loads with the first card: nothing to
+register.
+
+- **Headline figures**: mains availability, outages (a week, and how many
+  under a minute), the longest and the median, days since the last outage and
+  the record, equivalent full cycles, estimated runtime from the measured
+  drain, charge rate, mean level, time inside the charge window, automatic
+  shutdowns.
+- **Charts**: level and voltage hour by hour (day by day beyond a month) with
+  the window and the outages; time on battery day by day; a calendar of the
+  year; the hours of the day and the days of the week the power goes; where
+  the battery spends its time; your pack's own voltage curve against a typical
+  cell; the drain rate of every outage over time (it rises as the pack ages);
+  cycles and outages month by month.
+- **Records and tables**: longest outage, deepest discharge, lowest level,
+  highest voltage, worst day; every outage; every rest check with what the
+  gauge said at the same moment.
+- **Ranges** of 7, 30, 90 days and a year, and a **CSV export** of the hours.
+
+```yaml
+type: custom:x120x-stats-card
+days: 30                     # range at first; afterwards the last one used
+show: [kpis, level, calendar] # optional: only these blocks
+entry_id: …                  # optional, with more than one UPS
+```
+
+The blocks are `header`, `kpis`, `level`, `daily`, `records`, `calendar`,
+`clock`, `weekday`, `histogram`, `curve`, `drain`, `monthly`, `outages`,
+`rests`. With all of them the card is a page: put it in a **panel** view. A
+few cards with a block or two each fit a sections dashboard.
+
+**Where the data comes from.** The integration keeps its own history in
+`.storage/x120x.<entry>.history`: one point an hour for a year (mean, lowest
+and highest charge and voltage, minutes on battery and charging, points
+charged and used), every mains outage and every rest check. It is written
+once an hour, when an outage begins or ends and when Home Assistant stops,
+not at every reading. On the first start of this version it takes what is
+already there from Home Assistant's recorder: the hourly statistics of the
+battery and voltage sensors, for as long as they go back, and the outages
+from the mains sensor's history, for the recorder's purge window (ten days by
+default). The websocket commands `x120x/stats` and `x120x/hours` serve it.
+
+---
+
 ## Shutdown on low battery
 
 Two more controls on the device, and **no automation to write**:

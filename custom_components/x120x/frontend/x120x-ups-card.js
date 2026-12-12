@@ -1549,3 +1549,9 @@ if (!window.customCards.some((card) => card.type === "x120x-ups-card")) {
     preview: true,
   });
 }
+
+// The statistics card ships in its own file, loaded from here with the same
+// version query, so the single dashboard resource brings both cards.
+import(new URL(`./x120x-stats-card.js${new URL(import.meta.url).search}`, import.meta.url).href).catch((err) =>
+  console.warn("X120X: the statistics card could not be loaded", err),
+);
