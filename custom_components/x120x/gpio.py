@@ -46,6 +46,7 @@ FLAG_BIAS_DISABLED = 1 << 10
 
 # enum gpio_v2_line_attr_id
 _ATTR_ID_FLAGS = 1
+ATTR_ID_OUTPUT_VALUES = 2
 
 BIAS_FLAGS: dict[str | None, int] = {
     "pull_up": FLAG_BIAS_PULL_UP,
@@ -81,22 +82,29 @@ class GpioError(Exception):
     """Raised when the GPIO character device cannot be used."""
 
 
-def _pack_line_config(base_flags: int, attrs: list[tuple[int, int]]) -> bytes:
+LineAttr = tuple[int, int] | tuple[int, int, int]
+
+
+def _pack_line_config(base_flags: int, attrs: list[LineAttr]) -> bytes:
     """Pack a struct gpio_v2_line_config.
 
     ``attrs`` holds ``(flags, mask)`` pairs overriding ``base_flags`` for the
     lines selected by the bitmask, where bit N refers to the Nth line of the
-    request (not to the GPIO offset).
+    request (not to the GPIO offset). A third item ``ATTR_ID_OUTPUT_VALUES``
+    makes the first one the output levels of those lines instead, one bit per
+    line like the mask.
     """
     if len(attrs) > _GPIO_V2_LINE_NUM_ATTRS_MAX:
         raise GpioError("too many line attributes")
 
     # __u64 flags; __u32 num_attrs; __u32 padding[5];
     packed = struct.pack("<QI20x", base_flags, len(attrs))
-    for flags, mask in attrs:
-        # struct gpio_v2_line_attribute { __u32 id; __u32 padding; __u64 flags; }
+    for attr in attrs:
+        value, mask = attr[0], attr[1]
+        attr_id = attr[2] if len(attr) > 2 else _ATTR_ID_FLAGS
+        # struct gpio_v2_line_attribute { __u32 id; __u32 padding; __u64 value; }
         # followed by __u64 mask
-        packed += struct.pack("<IIQQ", _ATTR_ID_FLAGS, 0, flags, mask)
+        packed += struct.pack("<IIQQ", attr_id, 0, value, mask)
     packed += bytes(
         _SIZEOF_CONFIG_ATTRIBUTE * (_GPIO_V2_LINE_NUM_ATTRS_MAX - len(attrs))
     )
@@ -173,9 +181,7 @@ def find_header_chip() -> str:
 class LineRequest:
     """A held request over one or more GPIO lines.
 
-    The request must stay open for its configuration to have any effect: the
-    charge-enable pin is driven purely by its internal bias, and the kernel
-    restores the default bias as soon as the file descriptor is closed.
+    The charge-enable pin is driven for as long as the request stays open.
     """
 
     def __init__(
@@ -183,7 +189,7 @@ class LineRequest:
         chip_path: str,
         offsets: list[int],
         base_flags: int,
-        attrs: list[tuple[int, int]] | None = None,
+        attrs: list[LineAttr] | None = None,
         consumer: str = "x120x",
     ) -> None:
         if not offsets or len(offsets) > _GPIO_V2_LINES_MAX:
@@ -241,7 +247,7 @@ class LineRequest:
         return [(bits >> index) & 1 for index in range(len(self._offsets))]
 
     def set_config(
-        self, base_flags: int, attrs: list[tuple[int, int]] | None = None
+        self, base_flags: int, attrs: list[LineAttr] | None = None
     ) -> None:
         """Reconfigure the held lines, keeping the request (and its bias) alive."""
         if self._fd is None:

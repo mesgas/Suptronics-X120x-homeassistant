@@ -90,12 +90,14 @@ normal behaviour.
 | Cell voltage | I2C `0x36`, register `0x02` | big-endian word, 1.25 mV per LSB / 16 |
 | State of charge | I2C `0x36`, register `0x04` | big-endian word, 1/256 % per LSB |
 | Mains present | GPIO 6 (BCM) | high means the adapter is supplying power |
-| Charge enable | GPIO 16 (BCM) | pull-down enables charging, pull-up stops it |
+| Charge enable | GPIO 16 (BCM) | output: low enables charging, high stops it |
 
-The charge pin is not driven as an output: the board reads the level produced
-by the **internal bias** of the pin configured as an input. That is why the
-integration holds the GPIO line request open for its whole life — release it
-and the kernel restores the default bias, so the board goes back to charging.
+The charge pin is **driven as an output**, as Suptronics documents it
+(`pinctrl set 16 op dh` stops charging, `op dl` enables it): the pin's
+internal pull-up is too weak against the board's own pull-down, so a bias
+alone never pauses the charger. The integration holds the GPIO line request
+open for its whole life; when it is unloaded it first turns the pin back into
+an input with a pull-down, so the board goes back to charging.
 
 ### Why not `gpiod`
 

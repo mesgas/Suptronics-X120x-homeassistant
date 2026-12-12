@@ -4,7 +4,7 @@ Two independent pieces of hardware are involved:
 
 * a MAX17040-family fuel gauge on I2C, holding cell voltage and state of charge;
 * two GPIO lines on the 40-pin header -- power-loss detect (input) and charge
-  enable, which the board reads as a level driven by the pin's internal bias.
+  enable (output: low charges, high pauses charging).
 
 Every method here blocks and is meant to run in an executor thread.
 """
@@ -36,11 +36,13 @@ from .const import (
     UPS_STATUS_ONLINE,
 )
 from .gpio import (
+    ATTR_ID_OUTPUT_VALUES,
     BIAS_FLAGS,
     FLAG_BIAS_PULL_DOWN,
-    FLAG_BIAS_PULL_UP,
     FLAG_INPUT,
+    FLAG_OUTPUT,
     GpioError,
+    LineAttr,
     LineRequest,
     find_header_chip,
 )
@@ -51,6 +53,10 @@ _LOGGER = logging.getLogger(__name__)
 _PLD_INDEX = 0
 _CHG_INDEX = 1
 _CHG_MASK = 1 << _CHG_INDEX
+
+# Charge pin handed back before the lines are released: an input with a
+# pull-down, which the board reads as low, that is charging -- the safe side.
+_CHG_RELEASE_FLAGS = FLAG_INPUT | FLAG_BIAS_PULL_DOWN
 
 
 class X120XError(Exception):
@@ -152,8 +158,8 @@ class X120XDevice:
             self._lines = LineRequest(
                 chip,
                 offsets=[self._pld_pin, self._chg_pin],
-                base_flags=FLAG_INPUT | BIAS_FLAGS.get(self._pld_bias, 0),
-                attrs=[(self._charge_flags(charging_allowed), _CHG_MASK)],
+                base_flags=self._pld_flags,
+                attrs=self._charge_attrs(charging_allowed),
             )
         except GpioError as err:
             self.close()
@@ -180,6 +186,15 @@ class X120XDevice:
     def close(self) -> None:
         """Release both the bus and the lines. Blocking."""
         if self._lines is not None:
+            # What a released line does is up to the driver, so hand the
+            # charge pin back to charging first.
+            try:
+                self._lines.set_config(
+                    base_flags=self._pld_flags,
+                    attrs=[(_CHG_RELEASE_FLAGS, _CHG_MASK)],
+                )
+            except GpioError:
+                pass
             self._lines.close()
             self._lines = None
         if self._bus is not None:
@@ -239,11 +254,21 @@ class X120XDevice:
         """
         return self._charging_allowed
 
-    def _charge_flags(self, allowed: bool) -> int:
-        # Mirrors the vendor script: an input with a pull-down enables charging,
-        # a pull-up disables it.
-        bias = FLAG_BIAS_PULL_DOWN if allowed else FLAG_BIAS_PULL_UP
-        return FLAG_INPUT | bias
+    @property
+    def _pld_flags(self) -> int:
+        return FLAG_INPUT | BIAS_FLAGS.get(self._pld_bias, 0)
+
+    @staticmethod
+    def _charge_attrs(allowed: bool) -> list[LineAttr]:
+        # The charge pin is driven as an output, as Suptronics documents it
+        # ("pinctrl set 16 op dh" stops charging, "op dl" enables it). Its
+        # internal bias is not enough: the board holds the line low through a
+        # resistor a pull-up cannot overcome, so the charger never paused.
+        level = 0 if allowed else _CHG_MASK
+        return [
+            (FLAG_OUTPUT, _CHG_MASK),
+            (level, _CHG_MASK, ATTR_ID_OUTPUT_VALUES),
+        ]
 
     def set_charging(self, allowed: bool) -> None:
         """Enable or disable battery charging. Blocking."""
@@ -251,8 +276,8 @@ class X120XDevice:
             raise X120XError("device is not open")
         try:
             self._lines.set_config(
-                base_flags=FLAG_INPUT | BIAS_FLAGS.get(self._pld_bias, 0),
-                attrs=[(self._charge_flags(allowed), _CHG_MASK)],
+                base_flags=self._pld_flags,
+                attrs=self._charge_attrs(allowed),
             )
         except GpioError as err:
             raise X120XError(str(err)) from err
